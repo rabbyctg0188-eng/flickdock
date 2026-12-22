@@ -1,0 +1,292 @@
+name: Build FlickDock APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/yasin/flickdock
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.yasin.flickdock'
+            compileSdk 34
+            defaultConfig { applicationId 'com.yasin.flickdock'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY"/>
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="FlickDock" android:icon="@drawable/icon" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".SideService"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/yasin/flickdock/MainActivity.java <<'EOF'
+          package com.yasin.flickdock;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              SharedPreferences p = getSharedPreferences("s", 0);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(40, 100, 40, 100);
+              Switch left = new Switch(this);
+              left.setText("বাঁ দিকে রাখুন");
+              left.setChecked(p.getBoolean("left", false));
+              left.setOnCheckedChangeListener((v, c) -> p.edit().putBoolean("left", c).apply());
+              box.addView(left);
+              Button start = new Button(this);
+              start.setText("সাইডবার চালু করুন");
+              start.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this)) {
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                  return;
+                }
+                stopService(new Intent(this, SideService.class));
+                startForegroundService(new Intent(this, SideService.class));
+              });
+              box.addView(start);
+              Button stop = new Button(this);
+              stop.setText("বন্ধ করুন");
+              stop.setOnClickListener(v -> stopService(new Intent(this, SideService.class)));
+              box.addView(stop);
+              TextView t = new TextView(this);
+              t.setText("সাইডবারে যে অ্যাপগুলো চান, টিক দিন:");
+              box.addView(t);
+              Set<String> chosen = new HashSet<>(p.getStringSet("apps", new HashSet<>()));
+              Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              List<ResolveInfo> apps = getPackageManager().queryIntentActivities(q, 0);
+              apps.sort(new ResolveInfo.DisplayNameComparator(getPackageManager()));
+              for (ResolveInfo r : apps) {
+                String pkg = r.activityInfo.packageName;
+                CheckBox c = new CheckBox(this);
+                c.setText(r.loadLabel(getPackageManager()));
+                c.setChecked(chosen.contains(pkg));
+                c.setOnCheckedChangeListener((v, on) -> {
+                  if (on) chosen.add(pkg); else chosen.remove(pkg);
+                  p.edit().putStringSet("apps", new HashSet<>(chosen)).apply();
+                });
+                box.addView(c);
+              }
+              ScrollView s = new ScrollView(this);
+              s.addView(box);
+              setContentView(s);
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/yasin/flickdock/SideService.java <<'EOF'
+          package com.yasin.flickdock;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.*;
+          import java.net.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class SideService extends Service {
+            WindowManager wm;
+            View handle, panel;
+            boolean left, awake;
+            public IBinder onBind(Intent i) { return null; }
+
+            public void onCreate() {
+              super.onCreate();
+              NotificationChannel ch = new NotificationChannel("s", "Sidebar", NotificationManager.IMPORTANCE_MIN);
+              getSystemService(NotificationManager.class).createNotificationChannel(ch);
+              startForeground(1, new Notification.Builder(this, "s").setContentTitle("সাইডবার চালু আছে")
+                .setSmallIcon(android.R.drawable.ic_menu_sort_by_size).build());
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              left = getSharedPreferences("s", 0).getBoolean("left", false);
+              View bar = new View(this);
+              bar.setBackgroundColor(0x883D8BFF);
+              FrameLayout h = new FrameLayout(this);
+              h.addView(bar, new FrameLayout.LayoutParams(dp(5), -1, left ? Gravity.LEFT : Gravity.RIGHT));
+              final float[] x = new float[1];
+              h.setOnTouchListener((v, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) x[0] = e.getRawX();
+                if (e.getAction() == MotionEvent.ACTION_MOVE && panel == null
+                    && (left ? e.getRawX() - x[0] : x[0] - e.getRawX()) > dp(20)) open();
+                return true;
+              });
+              if (Build.VERSION.SDK_INT >= 29)
+                h.addOnLayoutChangeListener((v, a, b, c, d, e, f, g, i) ->
+                  v.setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, v.getWidth(), v.getHeight()))));
+              handle = h;
+              wm.addView(handle, params(dp(24), dp(160), 0));
+            }
+
+            int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+            WindowManager.LayoutParams params(int w, int h, int extra) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | extra, PixelFormat.TRANSLUCENT);
+              p.gravity = (left ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL;
+              return p;
+            }
+
+            void open() {
+              LinearLayout root = col();
+              root.setPadding(dp(10), dp(10), dp(10), dp(10));
+              root.setBackground(round(0xE6222733, 22));
+              LinearLayout top = col();
+              top.setPadding(dp(10), dp(8), dp(10), dp(8));
+              top.setBackground(round(0xF20B0F17, 16));
+              TextView ram = text("", 13), big = text("", 24);
+              top.addView(ram);
+              top.addView(big);
+              root.addView(top);
+              GridLayout g = new GridLayout(this);
+              g.setColumnCount(3);
+              g.addView(circle("নেট", false, v -> {
+                close();
+                go(new Intent(Build.VERSION.SDK_INT >= 29 ? Settings.Panel.ACTION_INTERNET_CONNECTIVITY : Settings.ACTION_WIRELESS_SETTINGS));
+              }));
+              NotificationManager nm = getSystemService(NotificationManager.class);
+              g.addView(circle("DND", nm.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL, v -> {
+                if (!nm.isNotificationPolicyAccessGranted()) { close(); go(new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)); return; }
+                boolean off = nm.getCurrentInterruptionFilter() == NotificationManager.INTERRUPTION_FILTER_ALL;
+                nm.setInterruptionFilter(off ? NotificationManager.INTERRUPTION_FILTER_PRIORITY : NotificationManager.INTERRUPTION_FILTER_ALL);
+                v.setBackground(round(off ? 0xFF247CFF : 0x33FFFFFF, 30));
+              }));
+              g.addView(circle("জাগা", awake, v -> {
+                awake = !awake;
+                WindowManager.LayoutParams p = (WindowManager.LayoutParams) handle.getLayoutParams();
+                p.flags ^= WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+                wm.updateViewLayout(handle, p);
+                v.setBackground(round(awake ? 0xFF247CFF : 0x33FFFFFF, 30));
+              }));
+              g.addView(circle("⇄ পাশ", false, v -> {
+                close();
+                left = !left;
+                getSharedPreferences("s", 0).edit().putBoolean("left", left).apply();
+                View bar = ((FrameLayout) handle).getChildAt(0);
+                FrameLayout.LayoutParams bp = (FrameLayout.LayoutParams) bar.getLayoutParams();
+                bp.gravity = left ? Gravity.LEFT : Gravity.RIGHT;
+                bar.setLayoutParams(bp);
+                WindowManager.LayoutParams p = (WindowManager.LayoutParams) handle.getLayoutParams();
+                p.gravity = (left ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL;
+                wm.updateViewLayout(handle, p);
+              }));
+              for (String pkg : getSharedPreferences("s", 0).getStringSet("apps", new HashSet<>())) {
+                try {
+                  ImageView icon = new ImageView(this);
+                  icon.setImageDrawable(getPackageManager().getApplicationIcon(pkg));
+                  icon.setOnClickListener(v -> { close(); floating(pkg); });
+                  g.addView(icon, cell());
+                } catch (Exception ignored) { }
+              }
+              root.addView(g);
+              ScrollView s = new ScrollView(this);
+              s.addView(root, new FrameLayout.LayoutParams(dp(216), -2));
+              s.setOnTouchListener((v, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_OUTSIDE) close();
+                return false;
+              });
+              panel = s;
+              wm.addView(s, params(dp(216), -2, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL));
+              Handler main = new Handler(Looper.getMainLooper());
+              new Thread(() -> {
+                while (panel == s) {
+                  long t = System.currentTimeMillis();
+                  String ping;
+                  try (Socket k = new Socket()) {
+                    k.connect(new InetSocketAddress("8.8.8.8", 53), 1500);
+                    ping = (System.currentTimeMillis() - t) + " ms";
+                  } catch (Exception e) { ping = "-- ms"; }
+                  Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+                  getSystemService(ActivityManager.class).getMemoryInfo(m);
+                  String a = "RAM " + (100 - m.availMem * 100 / m.totalMem) + "%    তাপ " + bat.getIntExtra("temperature", 0) / 10 + "°C";
+                  String b = ping + "   " + bat.getIntExtra("level", 0) + "%";
+                  main.post(() -> { ram.setText(a); big.setText(b); });
+                  SystemClock.sleep(2000);
+                }
+              }).start();
+            }
+
+            void floating(String pkg) {
+              Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+              if (i == null) return;
+              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+              int w = getResources().getDisplayMetrics().widthPixels, h = getResources().getDisplayMetrics().heightPixels;
+              ActivityOptions o = ActivityOptions.makeBasic();
+              o.setLaunchBounds(new Rect(w / 2, h / 8, w - w / 20, h * 7 / 8));
+              Bundle x = o.toBundle();
+              x.putInt("android.activity.windowingMode", 5);
+              try { startActivity(i, x); } catch (Exception e) { go(i); }
+            }
+
+            void go(Intent i) { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+            LinearLayout col() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
+            GradientDrawable round(int c, int r) { GradientDrawable d = new GradientDrawable(); d.setColor(c); d.setCornerRadius(dp(r)); return d; }
+            TextView text(String s, int size) { TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(Color.WHITE); t.setGravity(Gravity.CENTER); return t; }
+            GridLayout.LayoutParams cell() { GridLayout.LayoutParams p = new GridLayout.LayoutParams(); p.width = p.height = dp(52); p.setMargins(dp(6), dp(8), dp(6), 0); return p; }
+            View circle(String label, boolean on, View.OnClickListener c) {
+              TextView t = text(label, 13);
+              t.setBackground(round(on ? 0xFF247CFF : 0x33FFFFFF, 30));
+              t.setOnClickListener(c);
+              t.setLayoutParams(cell());
+              return t;
+            }
+
+            void close() { if (panel != null) { wm.removeView(panel); panel = null; } }
+
+            public void onDestroy() {
+              close();
+              if (handle != null) wm.removeView(handle);
+              super.onDestroy();
+            }
+          }
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:pathData="M0,0h108v108h-108z" android:fillColor="#1F3FBF"/>
+            <path android:pathData="M62,24h14a8,8 0,0 1,8 8v44a8,8 0,0 1,-8 8h-14a8,8 0,0 1,-8 -8v-44a8,8 0,0 1,8 -8z" android:fillColor="#FFFFFF"/>
+            <path android:pathData="M62,33h14v11h-14z M62,49h14v11h-14z M62,65h14v11h-14z" android:fillColor="#1F3FBF"/>
+            <path android:pathData="M42,40L28,54L42,68" android:strokeColor="#FFD23F" android:strokeWidth="8" android:strokeLineCap="round" android:strokeLineJoin="round"/>
+          </vector>
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlickDock-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
